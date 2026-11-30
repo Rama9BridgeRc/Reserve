@@ -426,14 +426,10 @@
         const SEATS_PER_ROW = 15;
         const VIP_ROWS = ['A', 'E'];
 
-        // แยก Session ของแอดมินต่อแท็บเบราว์เซอร์
-        let sessionId = sessionStorage.getItem('bma_admin_session_id');
-        if (!sessionId) {
-            sessionId = 'admin_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-            sessionStorage.setItem('bma_admin_session_id', sessionId);
-        }
+        // สร้าง Session ID เฉพาะของหน้าต่างแอดมินนี้ เพื่อไม่ให้ซ้ำกันเมื่อเปิดหลายแท็บ
+        const sessionId = 'admin_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
         let lockedEditSeat = null;
-        let lockedEditSeatTime = 0;
+        let isEditSeatInFlight = false;
         let adminEditSyncVersion = 0;
         let adminEditPendingOps = 0;
         let adminEditSeq = 0;
@@ -451,12 +447,9 @@
             document.getElementById('admin-login-modal').classList.remove('hidden');
             document.getElementById('admin-dashboard').classList.add('hidden');
             document.getElementById('admin-dashboard').classList.remove('flex');
-
-            // ปลดล็อกที่นั่งค้างหากมี
-            fetchAPI('unlockSeat', { seatId: 'all_session', sessionId: sessionId }).catch(() => {});
         });
 
-        window.addEventListener('beforeunload', () => {
+        function releaseAdminPageLocks() {
             if (lockedEditSeat) {
                 const payload = JSON.stringify({
                     action: 'unlockSeat',
@@ -467,7 +460,9 @@
                     navigator.sendBeacon(SCRIPT_URL, payload);
                 }
             }
-        });
+        }
+        window.addEventListener('beforeunload', releaseAdminPageLocks);
+        window.addEventListener('pagehide', releaseAdminPageLocks);
 
         async function fetchAPI(action, data = {}) {
             data.action = action;
@@ -925,7 +920,7 @@
                         updateAdminFullMapLive(res.data || {});
                     }
                 } catch (e) {}
-            }, 2000);
+            }, 1200);
         }
 
         function closeAdminMap() {
@@ -1046,7 +1041,7 @@
                         updateMiniMapLive(res.data || {}, item.seat, 'admin-mini-seat-grid', 'edit-seat');
                     }
                 } catch (e) {}
-            }, 2000);
+            }, 1200);
         }
 
         function closeEditModal() {
@@ -1057,7 +1052,7 @@
             if (lockedEditSeat) {
                 fetchAPI('unlockSeat', { seatId: lockedEditSeat, sessionId: sessionId }).catch(() => {});
                 lockedEditSeat = null;
-                lockedEditSeatTime = 0;
+                isEditSeatInFlight = false;
             }
             document.getElementById('admin-edit-modal').classList.add('hidden');
         }
@@ -1067,7 +1062,7 @@
             grid.style.gridTemplateColumns = `22px repeat(${SEATS_PER_ROW}, 32px)`;
             grid.innerHTML = '';
             lockedEditSeat = null;
-            lockedEditSeatTime = 0;
+            isEditSeatInFlight = false;
 
             ROWS.forEach(row => {
                 const label = document.createElement('div');
@@ -1090,7 +1085,7 @@
                                 adminEditSyncVersion++;
                                 fetchAPI('unlockSeat', { seatId: lockedEditSeat, sessionId: sessionId }).catch(() => {});
                                 lockedEditSeat = null;
-                                lockedEditSeatTime = 0;
+                                isEditSeatInFlight = false;
                             }
                             grid.querySelectorAll('.selected-new').forEach(el => {
                                 el.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
@@ -1124,6 +1119,7 @@
                             const mySeq = adminEditSeq;
                             adminEditSyncVersion++;
                             adminEditPendingOps++;
+                            isEditSeatInFlight = true;
 
                             // คืนค่าช่องที่เลือกก่อนหน้าให้ว่าง และแสดงช่องใหม่เป็นสีเขียวทันที
                             grid.querySelectorAll('.selected-new').forEach(el => {
@@ -1136,7 +1132,6 @@
 
                             this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition selected-new bg-green-500 text-white border-green-600 border cursor-pointer";
                             lockedEditSeat = seatId;
-                            lockedEditSeatTime = Date.now();
                             document.getElementById(inputId).value = seatId;
 
                             try {
@@ -1147,18 +1142,26 @@
                                     previousSeatId: prevLocked || ''
                                 });
 
-                                if (mySeq === adminEditSeq && res.status !== 'success') {
-                                    this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
-                                    lockedEditSeat = null;
-                                    lockedEditSeatTime = 0;
-                                    document.getElementById(inputId).value = currentSeat;
-                                    grid.querySelectorAll('.current-seat-mark').forEach(el => {
-                                        el.classList.remove('bg-gray-400');
-                                        el.classList.add('bg-blue-500');
-                                    });
-                                    Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: res.message || `ไม่สามารถเลือกที่นั่ง ${seatId} ได้`, showConfirmButton: false, timer: 2500 });
+                                if (mySeq === adminEditSeq) {
+                                    isEditSeatInFlight = false;
+                                    if (res.status !== 'success') {
+                                        this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-gray-500 text-white opacity-85 cursor-not-allowed";
+                                        this.title = 'กำลังทำรายการ';
+                                        lockedEditSeat = null;
+                                        document.getElementById(inputId).value = currentSeat;
+                                        grid.querySelectorAll('.current-seat-mark').forEach(el => {
+                                            el.classList.remove('bg-gray-400');
+                                            el.classList.add('bg-blue-500');
+                                        });
+                                        Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: res.message || `ที่นั่ง ${seatId} มีผู้อื่นกำลังทำรายการ`, showConfirmButton: false, timer: 2500 });
+                                    }
+                                    if (res && res.data) {
+                                        updateMiniMapLive(res.data, currentSeat, containerId, inputId);
+                                    }
                                 }
-                            } catch (e) {} finally {
+                            } catch (e) {
+                                if (mySeq === adminEditSeq) isEditSeatInFlight = false;
+                            } finally {
                                 adminEditSyncVersion++;
                                 adminEditPendingOps = Math.max(0, adminEditPendingOps - 1);
                             }
@@ -1173,13 +1176,12 @@
             const grid = document.getElementById(containerId);
             if (!grid) return;
 
-            // ตรวจสอบว่าที่นั่งใหม่ที่แอดมินเลือกไว้ ถูกผู้ใช้งานเลือกทำรายการแทนหรือไม่ (เว้นระยะ 4 วินาทีหลังเลือก)
-            if (lockedEditSeat && (Date.now() - lockedEditSeatTime > 4000)) {
+            // ตรวจสอบกรณีที่นั่งที่แอดมินเลือกไว้หมดเวลา 3 นาทีหรือถูกผู้อื่นล็อกไปก่อนหน้า
+            if (lockedEditSeat && !isEditSeatInFlight) {
                 const lockedInfo = seatsMap[lockedEditSeat];
                 if (!lockedInfo || lockedInfo.status === 'booked' || (lockedInfo.status === 'locked' && lockedInfo.sessionId !== sessionId)) {
                     const droppedSeat = lockedEditSeat;
                     lockedEditSeat = null;
-                    lockedEditSeatTime = 0;
                     const inputEl = document.getElementById(inputId);
                     if (inputEl) inputEl.value = currentSeat;
 
@@ -1192,9 +1194,9 @@
                         toast: true,
                         position: 'top-end',
                         icon: 'warning',
-                        title: `ที่นั่ง ${droppedSeat} มีผู้ใช้งานเลือกทำรายการแล้ว ระบบได้ยกเลิกการเลือกให้อัตโนมัติ`,
+                        title: `ที่นั่ง ${droppedSeat} มีผู้อื่นทำรายการแล้ว ระบบได้ยกเลิกการเลือกให้อัตโนมัติ`,
                         showConfirmButton: false,
-                        timer: 3500
+                        timer: 3000
                     });
                 }
             }
@@ -1247,7 +1249,7 @@
 
                 if (res.status === 'success') {
                     lockedEditSeat = null;
-                    lockedEditSeatTime = 0;
+                    isEditSeatInFlight = false;
                     closeEditModal();
                     Swal.fire({ icon: 'success', title: 'บันทึกการแก้ไขเรียบร้อย', timer: 1500, showConfirmButton: false });
                     await loadAdminData();
