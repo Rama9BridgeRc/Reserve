@@ -425,13 +425,8 @@
         const urlParams = new URLSearchParams(window.location.search);
         const isAdminMode = urlParams.get('admin') === 'true';
 
-        // แยก Session ของแต่ละแท็บและบทบาท (แอดมิน vs ผู้ใช้) ไม่ให้ทับซ้อนกัน
-        const sessionStorageKey = isAdminMode ? 'bma_admin_booking_session_id' : 'bma_user_session_id';
-        let sessionId = sessionStorage.getItem(sessionStorageKey);
-        if (!sessionId) {
-            sessionId = (isAdminMode ? 'admin_' : 'user_') + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-            sessionStorage.setItem(sessionStorageKey, sessionId);
-        }
+        // สร้าง Session ID เฉพาะของหน้าต่างนี้ เพื่อไม่ให้ซ้ำกันเมื่อเปิดหลายแท็บหรือสลับโหมดแอดมิน/ผู้ใช้
+        const sessionId = (isAdminMode ? 'admin_' : 'user_') + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
         let lockedEditSeat = null;
 
         let globalSeatsData = {};
@@ -439,7 +434,8 @@
         let seatSyncVersion = 0;
         let pendingLockOps = 0;
         let seatOpSeq = {};
-        let localLockTimestamps = {};
+        let inFlightSeatOps = {};
+        let isPollingMainSeats = false;
         let pollingInterval = null;
         let sysNameData = "ระบบจองที่นั่งศูนย์นันทนาการ";
         let eventNameData = "กิจกรรมศูนย์นันทนาการ";
@@ -461,8 +457,8 @@
             initApp();
         });
 
-        // ปลดล็อกที่นั่งค้างหากปิดหน้าต่างเบราว์เซอร์
-        window.addEventListener('beforeunload', () => {
+        // ปลดล็อกที่นั่งค้างเฉพาะของหน้าต่างนี้เมื่อปิดหรือรีเฟรชหน้า
+        function releaseCurrentPageLocks() {
             if (localSelectedSeats.length > 0 || lockedEditSeat) {
                 const payload = JSON.stringify({
                     action: 'unlockSeat',
@@ -473,7 +469,9 @@
                     navigator.sendBeacon(SCRIPT_URL, payload);
                 }
             }
-        });
+        }
+        window.addEventListener('beforeunload', releaseCurrentPageLocks);
+        window.addEventListener('pagehide', releaseCurrentPageLocks);
 
         async function fetchAPI(action, data = {}) {
             data.action = action;
@@ -573,11 +571,6 @@
 
         async function initApp() {
             showLoader('กำลังโหลดข้อมูลระบบ...');
-            // ล้างสถานะล็อกที่อาจค้างอยู่จากแท็บเดียวกันก่อนเริ่มใช้งานใหม่
-            const oldUserSess = sessionStorage.getItem('bma_user_session_id');
-            const oldAdminSess = sessionStorage.getItem('bma_admin_booking_session_id');
-            if (oldUserSess) fetchAPI('unlockSeat', { seatId: 'all_session', sessionId: oldUserSess }).catch(() => {});
-            if (oldAdminSess) fetchAPI('unlockSeat', { seatId: 'all_session', sessionId: oldAdminSess }).catch(() => {});
 
             try {
                 const res = await fetchAPI('getSettings');
@@ -651,7 +644,8 @@
 
             if (pollingInterval) clearInterval(pollingInterval);
             pollingInterval = setInterval(async () => {
-                if (!document.getElementById('step-1').classList.contains('hidden') && pendingLockOps === 0) {
+                if (!document.getElementById('step-1').classList.contains('hidden') && pendingLockOps === 0 && !isPollingMainSeats) {
+                    isPollingMainSeats = true;
                     const reqVersion = seatSyncVersion;
                     try {
                         const res = await fetchAPI('getSeats');
@@ -659,9 +653,11 @@
                             globalSeatsData = res.data || {};
                             updateSeatMapLive();
                         }
-                    } catch (e) {}
+                    } catch (e) {} finally {
+                        isPollingMainSeats = false;
+                    }
                 }
-            }, 2000);
+            }, 1200);
         }
 
         async function loadSeatMap() {
@@ -733,18 +729,15 @@
         }
 
         function updateSeatMapLive() {
-            // ตรวจสอบกรณีเกิดการกดพร้อมกันเสี้ยววินาทีและผู้อื่นล็อก/จองสำเร็จก่อน (เว้นระยะ 4 วินาทีหลังกดเลือกเพื่อรอชีตซิงค์)
+            // ตรวจสอบกรณีเกิดการกดพร้อมกันเสี้ยววินาทีและผู้อื่นล็อก/จองสำเร็จก่อน
             if (localSelectedSeats.length > 0) {
-                const now = Date.now();
                 const droppedSeats = [];
                 localSelectedSeats = localSelectedSeats.filter(seatId => {
-                    const lockedAt = localLockTimestamps[seatId] || 0;
-                    if (now - lockedAt < 4000) return true;
+                    if (inFlightSeatOps[seatId]) return true;
 
                     const info = globalSeatsData[seatId];
                     if (!info || info.status === 'booked' || (info.status === 'locked' && info.sessionId !== sessionId)) {
                         droppedSeats.push(seatId);
-                        delete localLockTimestamps[seatId];
                         return false;
                     }
                     return true;
@@ -757,7 +750,7 @@
                         icon: 'warning',
                         title: `ที่นั่ง ${droppedSeats.join(', ')} มีผู้อื่นทำรายการแล้ว ระบบได้คืนค่าที่นั่งให้อัตโนมัติ`,
                         showConfirmButton: false,
-                        timer: 3500
+                        timer: 3000
                     });
                 }
             }
@@ -775,6 +768,17 @@
             updateSelectedSummaryUI();
         }
 
+        function mergeServerSeatData(serverData) {
+            if (!serverData || typeof serverData !== 'object') return;
+            const merged = Object.assign({}, serverData);
+            localSelectedSeats.forEach(s => {
+                if (inFlightSeatOps[s]) {
+                    merged[s] = { status: 'locked', sessionId: sessionId, lockedByAdmin: isAdminMode };
+                }
+            });
+            globalSeatsData = merged;
+        }
+
         async function handleSeatClick(seatId) {
             const seatEl = document.getElementById(`seat-${seatId}`);
             if (!seatEl) return;
@@ -782,18 +786,28 @@
             // หากเลือกอยู่แล้ว ให้ยกเลิกการเลือกและเปลี่ยนเป็นว่างทันที (Optimistic UI)
             if (localSelectedSeats.includes(seatId)) {
                 seatOpSeq[seatId] = (seatOpSeq[seatId] || 0) + 1;
+                const mySeq = seatOpSeq[seatId];
                 seatSyncVersion++;
                 pendingLockOps++;
+                inFlightSeatOps[seatId] = true;
 
                 localSelectedSeats = localSelectedSeats.filter(s => s !== seatId);
                 delete globalSeatsData[seatId];
-                delete localLockTimestamps[seatId];
                 applySeatVisualState(seatEl, seatId);
                 updateSelectedSummaryUI();
 
                 try {
-                    await fetchAPI('unlockSeat', { seatId: seatId, sessionId: sessionId });
-                } catch (e) {} finally {
+                    const res = await fetchAPI('unlockSeat', { seatId: seatId, sessionId: sessionId });
+                    if (mySeq === seatOpSeq[seatId]) {
+                        delete inFlightSeatOps[seatId];
+                        if (res && res.data) {
+                            mergeServerSeatData(res.data);
+                            updateSeatMapLive();
+                        }
+                    }
+                } catch (e) {
+                    if (mySeq === seatOpSeq[seatId]) delete inFlightSeatOps[seatId];
+                } finally {
                     seatSyncVersion++;
                     pendingLockOps = Math.max(0, pendingLockOps - 1);
                 }
@@ -817,9 +831,9 @@
                 if (MAX_SEATS === 1 && localSelectedSeats.length === 1) {
                     prevSeatId = localSelectedSeats[0];
                     seatOpSeq[prevSeatId] = (seatOpSeq[prevSeatId] || 0) + 1;
+                    delete inFlightSeatOps[prevSeatId];
                     localSelectedSeats = [];
                     delete globalSeatsData[prevSeatId];
-                    delete localLockTimestamps[prevSeatId];
                     const prevEl = document.getElementById(`seat-${prevSeatId}`);
                     if (prevEl) applySeatVisualState(prevEl, prevSeatId);
                 } else {
@@ -838,9 +852,9 @@
             const mySeq = seatOpSeq[seatId];
             seatSyncVersion++;
             pendingLockOps++;
+            inFlightSeatOps[seatId] = true;
 
             localSelectedSeats.push(seatId);
-            localLockTimestamps[seatId] = Date.now();
             globalSeatsData[seatId] = { status: 'locked', sessionId: sessionId, lockedByAdmin: isAdminMode };
             applySeatVisualState(seatEl, seatId);
             updateSelectedSummaryUI();
@@ -854,35 +868,36 @@
                 });
 
                 if (mySeq === seatOpSeq[seatId]) {
+                    delete inFlightSeatOps[seatId];
                     if (res.status === 'success') {
-                        localLockTimestamps[seatId] = Date.now();
+                        if (res.data) {
+                            mergeServerSeatData(res.data);
+                            updateSeatMapLive();
+                        }
                     } else {
-                        // กรณีมีผู้ใช้งานอื่นกดตัดหน้าไปก่อนเสี้ยววินาที ให้คืนสถานะปุ่มกลับทันที
+                        // กรณีมีผู้ใช้งานอื่นกดตัดหน้าไปก่อนเสี้ยววินาที ให้เปลี่ยนปุ่มเป็นสีเทา (กำลังทำรายการ) ทันที
                         localSelectedSeats = localSelectedSeats.filter(s => s !== seatId);
-                        delete localLockTimestamps[seatId];
-                        delete globalSeatsData[seatId];
-                        applySeatVisualState(seatEl, seatId);
-                        updateSelectedSummaryUI();
+                        if (res.data) {
+                            mergeServerSeatData(res.data);
+                        } else {
+                            globalSeatsData[seatId] = { status: 'locked', sessionId: 'other' };
+                        }
+                        updateSeatMapLive();
 
                         Swal.fire({
                             toast: true,
                             position: 'top-end',
                             icon: 'warning',
-                            title: res.message || `ไม่สามารถเลือกที่นั่ง ${seatId} ได้`,
+                            title: res.message || `ที่นั่ง ${seatId} มีผู้อื่นกำลังทำรายการ`,
                             showConfirmButton: false,
                             timer: 2500
                         });
-                        const refreshRes = await fetchAPI('getSeats');
-                        if (refreshRes.status === 'success') {
-                            globalSeatsData = refreshRes.data || {};
-                            updateSeatMapLive();
-                        }
                     }
                 }
             } catch (e) {
                 if (mySeq === seatOpSeq[seatId]) {
+                    delete inFlightSeatOps[seatId];
                     localSelectedSeats = localSelectedSeats.filter(s => s !== seatId);
-                    delete localLockTimestamps[seatId];
                     delete globalSeatsData[seatId];
                     applySeatVisualState(seatEl, seatId);
                     updateSelectedSummaryUI();
@@ -1290,7 +1305,7 @@
                         updateMiniSeatGridLive(res.data || {}, ticket.seat);
                     }
                 } catch (e) {}
-            }, 2000);
+            }, 1200);
         }
 
         function renderMiniSeatGrid(seatsMap, currentSeat) {
