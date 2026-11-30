@@ -37,7 +37,7 @@
             min-width: 36px;
             border-radius: 8px 8px 4px 4px;
             cursor: pointer;
-            transition: all 0.2s ease-in-out;
+            transition: all 0.15s ease-in-out;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -49,8 +49,8 @@
             user-select: none;
         }
         .seat:hover:not(.booked):not(.locked-other):not(.vip-locked) {
-            transform: scale(1.1);
-            filter: brightness(0.92);
+            transform: scale(1.08);
+            filter: brightness(0.95);
         }
         .seat.standard-available {
             background-color: #fce7f3;
@@ -79,7 +79,7 @@
             border: 2px solid #6b7280 !important;
             color: white !important;
             cursor: not-allowed;
-            opacity: 0.85;
+            opacity: 0.9;
         }
         .seat-map-container {
             width: 100%;
@@ -436,6 +436,7 @@
         let seatOpSeq = {};
         let inFlightSeatOps = {};
         let isPollingMainSeats = false;
+        let isCheckingSettings = false;
         let pollingInterval = null;
         let sysNameData = "ระบบจองที่นั่งศูนย์นันทนาการ";
         let eventNameData = "กิจกรรมศูนย์นันทนาการ";
@@ -473,17 +474,25 @@
         window.addEventListener('beforeunload', releaseCurrentPageLocks);
         window.addEventListener('pagehide', releaseCurrentPageLocks);
 
-        async function fetchAPI(action, data = {}) {
-            data.action = action;
-            try {
-                const response = await fetch(SCRIPT_URL, {
-                    method: 'POST',
-                    body: JSON.stringify(data),
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' }
-                });
-                return await response.json();
-            } catch (error) {
-                throw error;
+        async function fetchAPI(action, data = {}, retries = 2) {
+            const payload = Object.assign({}, data, { action: action });
+            for (let attempt = 0; attempt <= retries; attempt++) {
+                try {
+                    const response = await fetch(SCRIPT_URL, {
+                        method: 'POST',
+                        body: JSON.stringify(payload),
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+                    });
+                    if (!response.ok) {
+                        throw new Error('HTTP ' + response.status);
+                    }
+                    return await response.json();
+                } catch (error) {
+                    if (attempt === retries) {
+                        throw error;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+                }
             }
         }
 
@@ -533,11 +542,13 @@
             });
         }
 
-        // ดึงสถานะระบบทุกๆ 3 วินาที
+        // ตรวจสอบสถานะระบบ (OPEN / AUTO / CLOSED) ทุกๆ 5 วินาที
         setInterval(async () => {
+            if (isCheckingSettings) return;
+            isCheckingSettings = true;
             try {
-                const checkRes = await fetchAPI('getSettings');
-                if (checkRes.status === 'success') {
+                const checkRes = await fetchAPI('getSettings', {}, 1);
+                if (checkRes && checkRes.status === 'success') {
                     if (checkRes.bookingLimit) {
                         applyBookingLimitUI(checkRes.bookingLimit);
                     }
@@ -548,7 +559,7 @@
                         if (!isStep2Active && !isStep3Active) {
                             if (document.getElementById('step-closed').classList.contains('hidden')) {
                                 if (localSelectedSeats.length > 0) {
-                                    fetchAPI('unlockSeat', { seatId: 'all_session', sessionId: sessionId });
+                                    fetchAPI('unlockSeat', { seatId: 'all_session', sessionId: sessionId }, 0).catch(() => {});
                                     localSelectedSeats = [];
                                 }
                                 Swal.fire({
@@ -566,8 +577,10 @@
                         }
                     }
                 }
-            } catch (e) {}
-        }, 3000);
+            } catch (e) {} finally {
+                isCheckingSettings = false;
+            }
+        }, 5000);
 
         async function initApp() {
             showLoader('กำลังโหลดข้อมูลระบบ...');
@@ -648,8 +661,8 @@
                     isPollingMainSeats = true;
                     const reqVersion = seatSyncVersion;
                     try {
-                        const res = await fetchAPI('getSeats');
-                        if (res.status === 'success' && reqVersion === seatSyncVersion && pendingLockOps === 0) {
+                        const res = await fetchAPI('getSeats', {}, 1);
+                        if (res && res.status === 'success' && reqVersion === seatSyncVersion && pendingLockOps === 0) {
                             globalSeatsData = res.data || {};
                             updateSeatMapLive();
                         }
@@ -657,20 +670,27 @@
                         isPollingMainSeats = false;
                     }
                 }
-            }, 1200);
+            }, 1500);
         }
 
         async function loadSeatMap() {
             showLoader('กำลังโหลดผังที่นั่ง...');
             try {
-                const res = await fetchAPI('getSeats');
-                if (res.status === 'success') {
+                const res = await fetchAPI('getSeats', {}, 2);
+                if (res && res.status === 'success') {
                     globalSeatsData = res.data || {};
                     renderSeatGrid();
+                } else {
+                    renderSeatGrid();
+                    Swal.fire({ icon: 'error', title: 'ไม่สามารถโหลดผังที่นั่งได้', text: (res && res.message) || 'เซิร์ฟเวอร์ตอบกลับผิดพลาด' });
                 }
             } catch (e) {
                 renderSeatGrid();
-                Swal.fire({ icon: 'error', title: 'ไม่สามารถโหลดผังที่นั่งได้', text: 'กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ต' });
+                Swal.fire({
+                    icon: 'error',
+                    title: 'ไม่สามารถเชื่อมต่อระบบหลังบ้านได้',
+                    text: 'กรุณาตรวจสอบการ Deploy ของ Google Apps Script (สิทธิ์ผู้เข้าถึงต้องเป็น "ทุกคน / Anyone") หรือตรวจสอบอินเทอร์เน็ต'
+                });
             }
             hideLoader();
         }
@@ -729,7 +749,6 @@
         }
 
         function updateSeatMapLive() {
-            // ตรวจสอบกรณีเกิดการกดพร้อมกันเสี้ยววินาทีและผู้อื่นล็อก/จองสำเร็จก่อน
             if (localSelectedSeats.length > 0) {
                 const droppedSeats = [];
                 localSelectedSeats = localSelectedSeats.filter(seatId => {
@@ -1300,12 +1319,12 @@
             selfEditPollingInterval = setInterval(async () => {
                 if (document.getElementById('self-edit-seat-area').classList.contains('hidden')) return;
                 try {
-                    const res = await fetchAPI('getSeats');
-                    if (res.status === 'success') {
+                    const res = await fetchAPI('getSeats', {}, 1);
+                    if (res && res.status === 'success') {
                         updateMiniSeatGridLive(res.data || {}, ticket.seat);
                     }
                 } catch (e) {}
-            }, 1200);
+            }, 1500);
         }
 
         function renderMiniSeatGrid(seatsMap, currentSeat) {
@@ -1381,7 +1400,7 @@
 
                                 if (mySeq === miniEditSeq && lockRes.status !== 'success') {
                                     this.classList.remove('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
-                                    this.classList.add('bg-pink-100', 'text-pink-700', 'border-pink-300');
+                                    this.classList.add('bg-gray-500', 'text-white', 'opacity-85', 'cursor-not-allowed');
                                     lockedEditSeat = null;
                                     document.getElementById('self-new-seat').value = currentSeat;
                                     grid.querySelectorAll('.current-seat-mark').forEach(el => {
@@ -1413,7 +1432,7 @@
                 } else if (info && info.status === 'locked' && info.sessionId !== sessionId) {
                     seatEl.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-gray-500 text-white opacity-85 cursor-not-allowed";
                     seatEl.title = 'กำลังทำรายการ';
-                } else if (!info) {
+                } else {
                     seatEl.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
                     seatEl.title = 'ว่าง';
                 }
