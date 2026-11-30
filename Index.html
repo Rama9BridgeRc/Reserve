@@ -438,7 +438,7 @@
         let localSelectedSeats = [];
         let seatSyncVersion = 0;
         let pendingLockOps = 0;
-        let seatInFlight = {};
+        let seatOpSeq = {};
         let localLockTimestamps = {};
         let pollingInterval = null;
         let sysNameData = "ระบบจองที่นั่งศูนย์นันทนาการ";
@@ -772,7 +772,7 @@
                 for (let i = 1; i <= SEATS_PER_ROW; i++) {
                     const seatId = `${row}${i}`;
                     const seatEl = document.getElementById(`seat-${seatId}`);
-                    if (seatEl && !seatInFlight[seatId]) {
+                    if (seatEl) {
                         applySeatVisualState(seatEl, seatId);
                     }
                 }
@@ -782,11 +782,11 @@
 
         async function handleSeatClick(seatId) {
             const seatEl = document.getElementById(`seat-${seatId}`);
-            if (!seatEl || seatInFlight[seatId]) return;
+            if (!seatEl) return;
 
-            // หากเลือกอยู่แล้ว ให้ยกเลิกการเลือกและปลดล็อก
+            // หากเลือกอยู่แล้ว ให้ยกเลิกการเลือกและเปลี่ยนเป็นว่างทันที (Optimistic UI)
             if (localSelectedSeats.includes(seatId)) {
-                seatInFlight[seatId] = true;
+                seatOpSeq[seatId] = (seatOpSeq[seatId] || 0) + 1;
                 seatSyncVersion++;
                 pendingLockOps++;
 
@@ -801,7 +801,6 @@
                 } catch (e) {} finally {
                     seatSyncVersion++;
                     pendingLockOps = Math.max(0, pendingLockOps - 1);
-                    delete seatInFlight[seatId];
                 }
                 return;
             }
@@ -813,71 +812,92 @@
                 return;
             }
             if (info && info.status === 'locked' && info.sessionId !== sessionId) {
-                // หากผู้ใช้ทั่วไปกดที่นั่งที่แอดมินล็อกไว้ จะส่งคำขอไปปลดล็อกแอดมินที่ฝั่งเซิร์ฟเวอร์
                 if (isAdminMode || !info.lockedByAdmin) {
                     Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: `ที่นั่ง ${seatId} มีผู้อื่นกำลังทำรายการ`, showConfirmButton: false, timer: 2000 });
                     return;
                 }
             }
 
-            // ตรวจสอบจำนวนสูงสุดสำหรับผู้ใช้ทั่วไป
+            // ตรวจสอบจำนวนสูงสุดสำหรับผู้ใช้ทั่วไป (หากจำกัด 1 ที่นั่ง ให้สลับช่องและคืนค่าช่องเดิมให้ว่างทันที)
+            let prevSeatId = '';
             if (!isAdminMode && localSelectedSeats.length >= MAX_SEATS) {
-                Swal.fire({
-                    icon: 'warning',
-                    title: 'เลือกที่นั่งครบจำนวนแล้ว',
-                    text: `สามารถเลือกได้สูงสุด ${MAX_SEATS} ที่นั่งต่อ 1 รายการจอง`,
-                    confirmButtonColor: '#ec4899'
-                });
-                return;
+                if (MAX_SEATS === 1 && localSelectedSeats.length === 1) {
+                    prevSeatId = localSelectedSeats[0];
+                    seatOpSeq[prevSeatId] = (seatOpSeq[prevSeatId] || 0) + 1;
+                    localSelectedSeats = [];
+                    delete globalSeatsData[prevSeatId];
+                    delete localLockTimestamps[prevSeatId];
+                    const prevEl = document.getElementById(`seat-${prevSeatId}`);
+                    if (prevEl) applySeatVisualState(prevEl, prevSeatId);
+                } else {
+                    Swal.fire({
+                        icon: 'warning',
+                        title: 'เลือกที่นั่งครบจำนวนแล้ว',
+                        text: `สามารถเลือกได้สูงสุด ${MAX_SEATS} ที่นั่งต่อ 1 รายการจอง`,
+                        confirmButtonColor: '#ec4899'
+                    });
+                    return;
+                }
             }
 
-            // แสดงสถานะกำลังโหลดบนปุ่มที่นั่ง
-            seatInFlight[seatId] = true;
+            // อัปเดตสถานะเป็นเลือกแล้ว (สีเขียว) ทันทีโดยไม่ต้องหมุนรอโหลด
+            seatOpSeq[seatId] = (seatOpSeq[seatId] || 0) + 1;
+            const mySeq = seatOpSeq[seatId];
             seatSyncVersion++;
             pendingLockOps++;
-            const originalText = seatEl.innerText;
-            seatEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs"></i>';
-            seatEl.style.pointerEvents = 'none';
+
+            localSelectedSeats.push(seatId);
+            localLockTimestamps[seatId] = Date.now();
+            globalSeatsData[seatId] = { status: 'locked', sessionId: sessionId, lockedByAdmin: isAdminMode };
+            applySeatVisualState(seatEl, seatId);
+            updateSelectedSummaryUI();
 
             try {
                 const res = await fetchAPI('lockSeat', {
                     seatId: seatId,
                     sessionId: sessionId,
-                    isAdmin: isAdminMode
+                    isAdmin: isAdminMode,
+                    previousSeatId: prevSeatId
                 });
 
-                seatEl.innerText = originalText;
-                seatEl.style.pointerEvents = 'auto';
+                if (mySeq === seatOpSeq[seatId]) {
+                    if (res.status === 'success') {
+                        localLockTimestamps[seatId] = Date.now();
+                    } else {
+                        // กรณีมีผู้ใช้งานอื่นกดตัดหน้าไปก่อนเสี้ยววินาที ให้คืนสถานะปุ่มกลับทันที
+                        localSelectedSeats = localSelectedSeats.filter(s => s !== seatId);
+                        delete localLockTimestamps[seatId];
+                        delete globalSeatsData[seatId];
+                        applySeatVisualState(seatEl, seatId);
+                        updateSelectedSummaryUI();
 
-                if (res.status === 'success') {
-                    localSelectedSeats.push(seatId);
-                    localLockTimestamps[seatId] = Date.now();
-                    globalSeatsData[seatId] = { status: 'locked', sessionId: sessionId, lockedByAdmin: isAdminMode };
-                    applySeatVisualState(seatEl, seatId);
-                    updateSelectedSummaryUI();
-                } else {
-                    Swal.fire({
-                        toast: true,
-                        position: 'top-end',
-                        icon: 'warning',
-                        title: res.message || `ไม่สามารถเลือกที่นั่ง ${seatId} ได้`,
-                        showConfirmButton: false,
-                        timer: 2500
-                    });
-                    const refreshRes = await fetchAPI('getSeats');
-                    if (refreshRes.status === 'success') {
-                        globalSeatsData = refreshRes.data || {};
-                        updateSeatMapLive();
+                        Swal.fire({
+                            toast: true,
+                            position: 'top-end',
+                            icon: 'warning',
+                            title: res.message || `ไม่สามารถเลือกที่นั่ง ${seatId} ได้`,
+                            showConfirmButton: false,
+                            timer: 2500
+                        });
+                        const refreshRes = await fetchAPI('getSeats');
+                        if (refreshRes.status === 'success') {
+                            globalSeatsData = refreshRes.data || {};
+                            updateSeatMapLive();
+                        }
                     }
                 }
             } catch (e) {
-                seatEl.innerText = originalText;
-                seatEl.style.pointerEvents = 'auto';
+                if (mySeq === seatOpSeq[seatId]) {
+                    localSelectedSeats = localSelectedSeats.filter(s => s !== seatId);
+                    delete localLockTimestamps[seatId];
+                    delete globalSeatsData[seatId];
+                    applySeatVisualState(seatEl, seatId);
+                    updateSelectedSummaryUI();
+                }
                 Swal.fire({ icon: 'error', title: 'เกิดข้อผิดพลาดในการเชื่อมต่อ' });
             } finally {
                 seatSyncVersion++;
                 pendingLockOps = Math.max(0, pendingLockOps - 1);
-                delete seatInFlight[seatId];
             }
         }
 
@@ -1285,6 +1305,7 @@
             grid.style.gridTemplateColumns = `22px repeat(${SEATS_PER_ROW}, 32px)`;
             grid.innerHTML = '';
             lockedEditSeat = null;
+            let miniEditSeq = 0;
 
             ROWS.forEach(row => {
                 const label = document.createElement('div');
@@ -1323,32 +1344,45 @@
                             if (seat.classList.contains('cursor-not-allowed')) return;
                             if (lockedEditSeat === seatId) return;
 
-                            const origText = this.innerText;
-                            this.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[9px]"></i>';
-                            const lockRes = await fetchAPI('lockSeat', { seatId: seatId, sessionId: sessionId, isAdmin: isAdminMode });
-                            this.innerText = origText;
+                            const prevLocked = lockedEditSeat;
+                            miniEditSeq++;
+                            const mySeq = miniEditSeq;
 
-                            if (lockRes.status === 'success') {
-                                if (lockedEditSeat) {
-                                    fetchAPI('unlockSeat', { seatId: lockedEditSeat, sessionId: sessionId }).catch(() => {});
+                            // เปลี่ยนสีช่องเดิมกลับเป็นว่าง และแสดงช่องใหม่เป็นสีเขียวทันที
+                            grid.querySelectorAll('.selected-new').forEach(el => {
+                                el.classList.remove('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
+                                el.classList.add('bg-pink-100', 'text-pink-700', 'border-pink-300');
+                            });
+                            grid.querySelectorAll('.current-seat-mark').forEach(el => {
+                                el.classList.remove('bg-blue-500');
+                                el.classList.add('bg-gray-400');
+                            });
+
+                            this.classList.remove('bg-pink-100', 'text-pink-700', 'border-pink-300');
+                            this.classList.add('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
+                            lockedEditSeat = seatId;
+                            document.getElementById('self-new-seat').value = seatId;
+
+                            try {
+                                const lockRes = await fetchAPI('lockSeat', {
+                                    seatId: seatId,
+                                    sessionId: sessionId,
+                                    isAdmin: isAdminMode,
+                                    previousSeatId: prevLocked || ''
+                                });
+
+                                if (mySeq === miniEditSeq && lockRes.status !== 'success') {
+                                    this.classList.remove('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
+                                    this.classList.add('bg-pink-100', 'text-pink-700', 'border-pink-300');
+                                    lockedEditSeat = null;
+                                    document.getElementById('self-new-seat').value = currentSeat;
+                                    grid.querySelectorAll('.current-seat-mark').forEach(el => {
+                                        el.classList.remove('bg-gray-400');
+                                        el.classList.add('bg-blue-500');
+                                    });
+                                    Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: lockRes.message, showConfirmButton: false, timer: 2500 });
                                 }
-                                lockedEditSeat = seatId;
-
-                                grid.querySelectorAll('.selected-new').forEach(el => {
-                                    el.classList.remove('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
-                                    el.classList.add('bg-pink-100', 'text-pink-700', 'border-pink-300');
-                                });
-                                grid.querySelectorAll('.current-seat-mark').forEach(el => {
-                                    el.classList.remove('bg-blue-500');
-                                    el.classList.add('bg-gray-400');
-                                });
-
-                                this.classList.remove('bg-pink-100', 'text-pink-700', 'border-pink-300');
-                                this.classList.add('selected-new', 'bg-green-500', 'text-white', 'border-green-600');
-                                document.getElementById('self-new-seat').value = seatId;
-                            } else {
-                                Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: lockRes.message, showConfirmButton: false, timer: 2500 });
-                            }
+                            } catch (e) {}
                         };
                     }
                     grid.appendChild(seat);
