@@ -464,24 +464,29 @@
         window.addEventListener('beforeunload', releaseAdminPageLocks);
         window.addEventListener('pagehide', releaseAdminPageLocks);
 
-        async function fetchAPI(action, data = {}, retries = 2) {
+        async function fetchAPI(action, data = {}, retries = 2, timeoutMs = 10000) {
             const payload = Object.assign({}, data, { action: action });
             for (let attempt = 0; attempt <= retries; attempt++) {
+                const controller = new AbortController();
+                const timerId = setTimeout(() => controller.abort(), timeoutMs);
                 try {
                     const response = await fetch(SCRIPT_URL, {
                         method: 'POST',
                         body: JSON.stringify(payload),
-                        headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        signal: controller.signal
                     });
+                    clearTimeout(timerId);
                     if (!response.ok) {
                         throw new Error('HTTP ' + response.status);
                     }
                     return await response.json();
                 } catch (error) {
+                    clearTimeout(timerId);
                     if (attempt === retries) {
                         throw error;
                     }
-                    await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+                    await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
                 }
             }
         }
@@ -920,15 +925,20 @@
             hideLoader();
 
             if (adminMapPollingInterval) clearInterval(adminMapPollingInterval);
+            let isPollingAdminMap = false;
             adminMapPollingInterval = setInterval(async () => {
-                if (document.getElementById('admin-map-modal').classList.contains('hidden')) return;
+                if (document.hidden || document.getElementById('admin-map-modal').classList.contains('hidden')) return;
+                if (isPollingAdminMap) return;
+                isPollingAdminMap = true;
                 try {
-                    const res = await fetchAPI('getSeats', {}, 1);
+                    const res = await fetchAPI('getSeats', {}, 0, 6000);
                     if (res && res.status === 'success') {
                         updateAdminFullMapLive(res.data || {});
                     }
-                } catch (e) {}
-            }, 1500);
+                } catch (e) {} finally {
+                    isPollingAdminMap = false;
+                }
+            }, 2000);
         }
 
         function closeAdminMap() {
@@ -1039,17 +1049,21 @@
             hideLoader();
 
             if (adminEditPollingInterval) clearInterval(adminEditPollingInterval);
+            let isPollingAdminEdit = false;
             adminEditPollingInterval = setInterval(async () => {
-                if (document.getElementById('admin-edit-modal').classList.contains('hidden')) return;
-                if (adminEditPendingOps > 0) return;
+                if (document.hidden || document.getElementById('admin-edit-modal').classList.contains('hidden')) return;
+                if (adminEditPendingOps > 0 || isPollingAdminEdit) return;
+                isPollingAdminEdit = true;
                 const reqVer = adminEditSyncVersion;
                 try {
-                    const res = await fetchAPI('getSeats', {}, 1);
+                    const res = await fetchAPI('getSeats', {}, 0, 6000);
                     if (res && res.status === 'success' && reqVer === adminEditSyncVersion && adminEditPendingOps === 0) {
                         updateMiniMapLive(res.data || {}, item.seat, 'admin-mini-seat-grid', 'edit-seat');
                     }
-                } catch (e) {}
-            }, 1500);
+                } catch (e) {} finally {
+                    isPollingAdminEdit = false;
+                }
+            }, 2000);
         }
 
         function closeEditModal() {
