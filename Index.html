@@ -723,13 +723,8 @@
                 seatEl.title = 'จองแล้ว';
             } else if (info && info.status === 'locked' && info.sessionId !== sessionId) {
                 seatEl.className = 'seat locked-other';
-                if (!isAdminMode && info.lockedByAdmin) {
-                    seatEl.style.cursor = 'pointer';
-                    seatEl.title = 'แอดมินกำลังทำรายการ (คลิกเพื่อเลือกที่นั่งนี้ได้)';
-                } else {
-                    seatEl.style.cursor = 'not-allowed';
-                    seatEl.title = 'กำลังทำรายการ';
-                }
+                seatEl.style.cursor = 'not-allowed';
+                seatEl.title = 'กำลังทำรายการ';
             } else {
                 seatEl.className = 'seat standard-available';
                 seatEl.style.cursor = 'pointer';
@@ -738,8 +733,8 @@
         }
 
         function updateSeatMapLive() {
-            // ตรวจสอบว่าที่นั่งที่แอดมินเลือกไว้ ถูกผู้ใช้งานทั่วไปกดเลือกตัดหน้าไปหรือไม่ (เว้นระยะ 4 วินาทีหลังกดเลือกเพื่อรอชีตซิงค์)
-            if (isAdminMode && localSelectedSeats.length > 0) {
+            // ตรวจสอบกรณีเกิดการกดพร้อมกันเสี้ยววินาทีและผู้อื่นล็อก/จองสำเร็จก่อน (เว้นระยะ 4 วินาทีหลังกดเลือกเพื่อรอชีตซิงค์)
+            if (localSelectedSeats.length > 0) {
                 const now = Date.now();
                 const droppedSeats = [];
                 localSelectedSeats = localSelectedSeats.filter(seatId => {
@@ -760,7 +755,7 @@
                         toast: true,
                         position: 'top-end',
                         icon: 'warning',
-                        title: `ที่นั่ง ${droppedSeats.join(', ')} มีผู้ใช้งานเลือกทำรายการแล้ว ระบบได้ยกเลิกการเลือกให้อัตโนมัติ`,
+                        title: `ที่นั่ง ${droppedSeats.join(', ')} มีผู้อื่นทำรายการแล้ว ระบบได้คืนค่าที่นั่งให้อัตโนมัติ`,
                         showConfirmButton: false,
                         timer: 3500
                     });
@@ -812,10 +807,8 @@
                 return;
             }
             if (info && info.status === 'locked' && info.sessionId !== sessionId) {
-                if (isAdminMode || !info.lockedByAdmin) {
-                    Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: `ที่นั่ง ${seatId} มีผู้อื่นกำลังทำรายการ`, showConfirmButton: false, timer: 2000 });
-                    return;
-                }
+                Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: `ที่นั่ง ${seatId} มีผู้อื่นกำลังทำรายการ`, showConfirmButton: false, timer: 2000 });
+                return;
             }
 
             // ตรวจสอบจำนวนสูงสุดสำหรับผู้ใช้ทั่วไป (หากจำกัด 1 ที่นั่ง ให้สลับช่องและคืนค่าช่องเดิมให้ว่างทันที)
