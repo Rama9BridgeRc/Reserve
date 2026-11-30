@@ -464,17 +464,25 @@
         window.addEventListener('beforeunload', releaseAdminPageLocks);
         window.addEventListener('pagehide', releaseAdminPageLocks);
 
-        async function fetchAPI(action, data = {}) {
-            data.action = action;
-            try {
-                const response = await fetch(SCRIPT_URL, {
-                    method: 'POST',
-                    body: JSON.stringify(data),
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' }
-                });
-                return await response.json();
-            } catch (error) {
-                throw error;
+        async function fetchAPI(action, data = {}, retries = 2) {
+            const payload = Object.assign({}, data, { action: action });
+            for (let attempt = 0; attempt <= retries; attempt++) {
+                try {
+                    const response = await fetch(SCRIPT_URL, {
+                        method: 'POST',
+                        body: JSON.stringify(payload),
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+                    });
+                    if (!response.ok) {
+                        throw new Error('HTTP ' + response.status);
+                    }
+                    return await response.json();
+                } catch (error) {
+                    if (attempt === retries) {
+                        throw error;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+                }
             }
         }
 
@@ -915,12 +923,12 @@
             adminMapPollingInterval = setInterval(async () => {
                 if (document.getElementById('admin-map-modal').classList.contains('hidden')) return;
                 try {
-                    const res = await fetchAPI('getSeats');
-                    if (res.status === 'success') {
+                    const res = await fetchAPI('getSeats', {}, 1);
+                    if (res && res.status === 'success') {
                         updateAdminFullMapLive(res.data || {});
                     }
                 } catch (e) {}
-            }, 1200);
+            }, 1500);
         }
 
         function closeAdminMap() {
@@ -1036,12 +1044,12 @@
                 if (adminEditPendingOps > 0) return;
                 const reqVer = adminEditSyncVersion;
                 try {
-                    const res = await fetchAPI('getSeats');
-                    if (res.status === 'success' && reqVer === adminEditSyncVersion && adminEditPendingOps === 0) {
+                    const res = await fetchAPI('getSeats', {}, 1);
+                    if (res && res.status === 'success' && reqVer === adminEditSyncVersion && adminEditPendingOps === 0) {
                         updateMiniMapLive(res.data || {}, item.seat, 'admin-mini-seat-grid', 'edit-seat');
                     }
                 } catch (e) {}
-            }, 1200);
+            }, 1500);
         }
 
         function closeEditModal() {
@@ -1176,7 +1184,6 @@
             const grid = document.getElementById(containerId);
             if (!grid) return;
 
-            // ตรวจสอบกรณีที่นั่งที่แอดมินเลือกไว้หมดเวลา 3 นาทีหรือถูกผู้อื่นล็อกไปก่อนหน้า
             if (lockedEditSeat && !isEditSeatInFlight) {
                 const lockedInfo = seatsMap[lockedEditSeat];
                 if (!lockedInfo || lockedInfo.status === 'booked' || (lockedInfo.status === 'locked' && lockedInfo.sessionId !== sessionId)) {
