@@ -435,7 +435,8 @@
         let lockedEditSeat = null;
         let lockedEditSeatTime = 0;
         let adminEditSyncVersion = 0;
-        let adminEditInFlight = {};
+        let adminEditPendingOps = 0;
+        let adminEditSeq = 0;
         let isAdminAuthenticated = false;
         let adminMapPollingInterval = null;
         let adminEditPollingInterval = null;
@@ -1037,11 +1038,11 @@
             if (adminEditPollingInterval) clearInterval(adminEditPollingInterval);
             adminEditPollingInterval = setInterval(async () => {
                 if (document.getElementById('admin-edit-modal').classList.contains('hidden')) return;
-                if (Object.keys(adminEditInFlight).length > 0) return;
+                if (adminEditPendingOps > 0) return;
                 const reqVer = adminEditSyncVersion;
                 try {
                     const res = await fetchAPI('getSeats');
-                    if (res.status === 'success' && reqVer === adminEditSyncVersion && Object.keys(adminEditInFlight).length === 0) {
+                    if (res.status === 'success' && reqVer === adminEditSyncVersion && adminEditPendingOps === 0) {
                         updateMiniMapLive(res.data || {}, item.seat, 'admin-mini-seat-grid', 'edit-seat');
                     }
                 } catch (e) {}
@@ -1116,46 +1117,50 @@
 
                         seat.onclick = async function() {
                             if (seat.classList.contains('cursor-not-allowed')) return;
-                            if (lockedEditSeat === seatId || adminEditInFlight[seatId]) return;
+                            if (lockedEditSeat === seatId) return;
 
-                            adminEditInFlight[seatId] = true;
+                            const prevLocked = lockedEditSeat;
+                            adminEditSeq++;
+                            const mySeq = adminEditSeq;
                             adminEditSyncVersion++;
-                            const origText = this.innerText;
-                            this.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[9px]"></i>';
+                            adminEditPendingOps++;
+
+                            // คืนค่าช่องที่เลือกก่อนหน้าให้ว่าง และแสดงช่องใหม่เป็นสีเขียวทันที
+                            grid.querySelectorAll('.selected-new').forEach(el => {
+                                el.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
+                            });
+                            grid.querySelectorAll('.current-seat-mark').forEach(el => {
+                                el.classList.remove('bg-blue-500');
+                                el.classList.add('bg-gray-400');
+                            });
+
+                            this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition selected-new bg-green-500 text-white border-green-600 border cursor-pointer";
+                            lockedEditSeat = seatId;
+                            lockedEditSeatTime = Date.now();
+                            document.getElementById(inputId).value = seatId;
 
                             try {
                                 const res = await fetchAPI('lockSeat', {
                                     seatId: seatId,
                                     sessionId: sessionId,
-                                    isAdmin: true
+                                    isAdmin: true,
+                                    previousSeatId: prevLocked || ''
                                 });
-                                this.innerText = origText;
 
-                                if (res.status === 'success') {
-                                    adminEditSyncVersion++;
-                                    if (lockedEditSeat) {
-                                        fetchAPI('unlockSeat', { seatId: lockedEditSeat, sessionId: sessionId }).catch(() => {});
-                                    }
-                                    lockedEditSeat = seatId;
-                                    lockedEditSeatTime = Date.now();
-
-                                    grid.querySelectorAll('.selected-new').forEach(el => {
-                                        el.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
-                                    });
+                                if (mySeq === adminEditSeq && res.status !== 'success') {
+                                    this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition bg-pink-100 text-pink-700 border-pink-300 border hover:bg-pink-200 cursor-pointer";
+                                    lockedEditSeat = null;
+                                    lockedEditSeatTime = 0;
+                                    document.getElementById(inputId).value = currentSeat;
                                     grid.querySelectorAll('.current-seat-mark').forEach(el => {
-                                        el.classList.remove('bg-blue-500');
-                                        el.classList.add('bg-gray-400');
+                                        el.classList.remove('bg-gray-400');
+                                        el.classList.add('bg-blue-500');
                                     });
-
-                                    this.className = "w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-bold whitespace-nowrap transition selected-new bg-green-500 text-white border-green-600 border cursor-pointer";
-                                    document.getElementById(inputId).value = seatId;
-                                } else {
                                     Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: res.message || `ไม่สามารถเลือกที่นั่ง ${seatId} ได้`, showConfirmButton: false, timer: 2500 });
                                 }
-                            } catch (e) {
-                                this.innerText = origText;
-                            } finally {
-                                delete adminEditInFlight[seatId];
+                            } catch (e) {} finally {
+                                adminEditSyncVersion++;
+                                adminEditPendingOps = Math.max(0, adminEditPendingOps - 1);
                             }
                         };
                     }
@@ -1196,7 +1201,7 @@
 
             grid.querySelectorAll('[data-admin-mini-seat]').forEach(seatEl => {
                 const seatId = seatEl.getAttribute('data-admin-mini-seat');
-                if (seatId === currentSeat || seatId === lockedEditSeat || adminEditInFlight[seatId]) return;
+                if (seatId === currentSeat || seatId === lockedEditSeat) return;
 
                 const info = seatsMap[seatId];
                 if (info && info.status === 'booked') {
