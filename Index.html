@@ -474,24 +474,29 @@
         window.addEventListener('beforeunload', releaseCurrentPageLocks);
         window.addEventListener('pagehide', releaseCurrentPageLocks);
 
-        async function fetchAPI(action, data = {}, retries = 2) {
+        async function fetchAPI(action, data = {}, retries = 2, timeoutMs = 10000) {
             const payload = Object.assign({}, data, { action: action });
             for (let attempt = 0; attempt <= retries; attempt++) {
+                const controller = new AbortController();
+                const timerId = setTimeout(() => controller.abort(), timeoutMs);
                 try {
                     const response = await fetch(SCRIPT_URL, {
                         method: 'POST',
                         body: JSON.stringify(payload),
-                        headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        signal: controller.signal
                     });
+                    clearTimeout(timerId);
                     if (!response.ok) {
                         throw new Error('HTTP ' + response.status);
                     }
                     return await response.json();
                 } catch (error) {
+                    clearTimeout(timerId);
                     if (attempt === retries) {
                         throw error;
                     }
-                    await new Promise(resolve => setTimeout(resolve, 450 * (attempt + 1)));
+                    await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
                 }
             }
         }
@@ -542,12 +547,12 @@
             });
         }
 
-        // ตรวจสอบสถานะระบบ (OPEN / AUTO / CLOSED) ทุกๆ 5 วินาที
+        // ตรวจสอบสถานะระบบ (OPEN / AUTO / CLOSED) ทุกๆ 10 วินาที (ข้ามเมื่อพับหน้าจอ)
         setInterval(async () => {
-            if (isCheckingSettings) return;
+            if (document.hidden || isCheckingSettings) return;
             isCheckingSettings = true;
             try {
-                const checkRes = await fetchAPI('getSettings', {}, 1);
+                const checkRes = await fetchAPI('getSettings', {}, 1, 7000);
                 if (checkRes && checkRes.status === 'success') {
                     if (checkRes.bookingLimit) {
                         applyBookingLimitUI(checkRes.bookingLimit);
@@ -580,7 +585,7 @@
             } catch (e) {} finally {
                 isCheckingSettings = false;
             }
-        }, 5000);
+        }, 10000);
 
         async function initApp() {
             showLoader('กำลังโหลดข้อมูลระบบ...');
@@ -656,21 +661,25 @@
             await loadSeatMap();
 
             if (pollingInterval) clearInterval(pollingInterval);
-            pollingInterval = setInterval(async () => {
-                if (!document.getElementById('step-1').classList.contains('hidden') && pendingLockOps === 0 && !isPollingMainSeats) {
-                    isPollingMainSeats = true;
-                    const reqVersion = seatSyncVersion;
-                    try {
-                        const res = await fetchAPI('getSeats', {}, 1);
-                        if (res && res.status === 'success' && reqVersion === seatSyncVersion && pendingLockOps === 0) {
-                            globalSeatsData = res.data || {};
-                            updateSeatMapLive();
-                        }
-                    } catch (e) {} finally {
-                        isPollingMainSeats = false;
+            const syncMainSeatsNow = async () => {
+                if (document.hidden || document.getElementById('step-1').classList.contains('hidden')) return;
+                if (pendingLockOps > 0 || isPollingMainSeats) return;
+                isPollingMainSeats = true;
+                const reqVersion = seatSyncVersion;
+                try {
+                    const res = await fetchAPI('getSeats', {}, 0, 6000);
+                    if (res && res.status === 'success' && reqVersion === seatSyncVersion && pendingLockOps === 0) {
+                        globalSeatsData = res.data || {};
+                        updateSeatMapLive();
                     }
+                } catch (e) {} finally {
+                    isPollingMainSeats = false;
                 }
-            }, 1500);
+            };
+            pollingInterval = setInterval(syncMainSeatsNow, 2000);
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) syncMainSeatsNow();
+            });
         }
 
         async function loadSeatMap() {
@@ -1316,15 +1325,20 @@
             hideLoader();
 
             if (selfEditPollingInterval) clearInterval(selfEditPollingInterval);
+            let isPollingSelfEdit = false;
             selfEditPollingInterval = setInterval(async () => {
-                if (document.getElementById('self-edit-seat-area').classList.contains('hidden')) return;
+                if (document.hidden || document.getElementById('self-edit-seat-area').classList.contains('hidden')) return;
+                if (isPollingSelfEdit) return;
+                isPollingSelfEdit = true;
                 try {
-                    const res = await fetchAPI('getSeats', {}, 1);
+                    const res = await fetchAPI('getSeats', {}, 0, 6000);
                     if (res && res.status === 'success') {
                         updateMiniSeatGridLive(res.data || {}, ticket.seat);
                     }
-                } catch (e) {}
-            }, 1500);
+                } catch (e) {} finally {
+                    isPollingSelfEdit = false;
+                }
+            }, 2000);
         }
 
         function renderMiniSeatGrid(seatsMap, currentSeat) {
